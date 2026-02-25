@@ -1,0 +1,903 @@
+FROM ZERO TO AUDIO OUTPUT
+Complete Build Guide: RAG System → Vector Embeddings → Voice Cloning
+
+Only the code files exist. This guide takes you to a working audio output.
+
+
+Phase
+What You're Building
+Time on Mac
+0
+Install Python, dependencies, create virtual environment
+10-20 min
+1
+Configure .env — tell the system where your files are
+5 min
+2
+Start Docker — boot Qdrant, Redis, PostgreSQL, MinIO
+2 min
+3
+Validate dataset — confirm L2 Arctic files are readable
+5-30 min
+4
+BUILD THE RAG SYSTEM — encode all audio → store in Qdrant
+2-4 hours
+5
+Start FastAPI server — initialise DB, load models
+5 min + 90s model load
+6
+Start Celery worker — pre-load XTTS v2 in worker process
+2 min + 90s model load
+7
+Submit a job — voice + accent + text → synthesised WAV
+30-90 sec
+
+IMPORTANT: Do NOT skip phases or run them out of order. Phase 4 (RAG indexing) MUST complete before Phase 5. The API server will start without embeddings but synthesis will fail at retrieval time.
+
+  PHASE 0 — ENVIRONMENT SETUP
+
+PHASE 0  —  Install Python Environment & Dependencies
+~15 min
+
+Step 0-A  Check Python version
+You need Python 3.10 or 3.11. Python 3.12 is NOT recommended — the TTS (XTTS v2) library has dependency conflicts on 3.12.
+
+Terminal — Check Python version
+python3 --version
+# Must show: Python 3.10.x  OR  Python 3.11.x
+
+# If you have multiple versions:
+python3.10 --version
+python3.11 --version
+
+# On Mac, install via pyenv if needed:
+brew install pyenv
+pyenv install 3.11.8
+pyenv global 3.11.8
+
+✅  VERIFY: python3 --version shows 3.10.x or 3.11.x
+
+Step 0-B  Create virtual environment
+Terminal — Create and activate venv
+# Navigate to the backend directory
+cd accent_voice_cloning/backend
+
+# Create the virtual environment
+python3.11 -m venv .venv
+
+# Activate it
+source .venv/bin/activate
+
+# Your prompt should now show (.venv) at the start:
+# (.venv) your-name@machine backend %
+
+# Upgrade pip first — old pip causes silent install failures
+pip install --upgrade pip setuptools wheel
+
+✅  VERIFY: Terminal prompt shows (.venv) prefix
+
+Step 0-C  Install all Python dependencies
+This installs everything listed in requirements.txt — FastAPI, SQLAlchemy, Celery, Qdrant client, HuBERT/SpeechBrain models, the TTS library, and all audio processing tools. This takes 5-15 minutes and downloads ~3 GB.
+
+Terminal — Install dependencies
+pip install -r requirements.txt
+
+# This installs (among others):
+#   torch torchvision torchaudio          — PyTorch with M-series Metal support
+#   TTS                                    — Coqui TTS (contains XTTS v2)
+#   transformers                           — HuBERT-Large from HuggingFace
+#   speechbrain                            — ECAPA-TDNN speaker encoder
+#   qdrant-client                          — Qdrant vector DB client
+#   fastapi uvicorn[standard]              — Web server
+#   celery[redis]                          — Async task queue
+#   sqlalchemy[asyncio] asyncpg            — Async PostgreSQL
+#   minio                                  — Object storage client
+#   noisereduce webrtcvad pyloudnorm        — Audio processing
+#   structlog                               — Structured logging
+
+# Expected final line:
+# Successfully installed ... (many packages)
+
+✅  VERIFY: No red ERROR lines in the pip output. Warnings about Python version compatibility are OK to ignore.
+
+Step 0-D  Verify critical packages
+Terminal — Verify key imports work
+# Run these one at a time. Each should print without errors:
+
+python -c "import torch; print('PyTorch:', torch.__version__, '| MPS:', torch.backends.mps.is_available())"
+# Expected: PyTorch: 2.x.x | MPS: True   (True = Mac GPU available)
+
+python -c "from TTS.api import TTS; print('TTS library: OK')"
+# Expected: TTS library: OK
+
+python -c "import transformers; print('Transformers:', transformers.__version__)"
+# Expected: Transformers: 4.x.x
+
+python -c "import qdrant_client; print('Qdrant client: OK')"
+# Expected: Qdrant client: OK
+
+python -c "import fastapi; print('FastAPI:', fastapi.__version__)"
+# Expected: FastAPI: 0.x.x
+
+✅  VERIFY: All 5 python -c commands print OK or a version number
+
+  PHASE 1 — CONFIGURE YOUR ENVIRONMENT
+
+PHASE 1  —  Create and Edit the .env File
+~5 min
+
+Step 1-A  Copy the example .env file
+Terminal
+cd accent_voice_cloning/backend
+cp .env.example .env
+# Now open .env in your text editor:
+open -a TextEdit .env    # Mac
+# or: code .env  (if you have VS Code)
+# or: nano .env  (terminal editor)
+
+Step 1-B  Set every required value
+The .env file controls everything. Here are the exact values you need to set for local development on Mac:
+
+.env — complete configuration for local Mac development
+# ── Application ────────────────────────────────────────────────────────
+APP_NAME=Accent Voice Cloning
+APP_VERSION=0.1.0
+ENVIRONMENT=development
+LOG_LEVEL=INFO
+
+# ── CRITICAL: Path to your L2 Arctic dataset ────────────────────────────
+# Use the ABSOLUTE path (not relative). Get it by running:
+#   cd accent_voice_cloning/backend/data/l2arctic_release_v5.0 && pwd
+L2ARCTIC_DATA_DIR=/Users/YOUR_USERNAME/accent_voice_cloning/backend/data/l2arctic_release_v5.0
+
+# ── XTTS v2 model — will auto-download on first use (1.8 GB) ────────────
+XTTS_MODEL_NAME=tts_models/multilingual/multi-dataset/xtts_v2
+TTS_DEVICE=cpu
+# IMPORTANT: Keep TTS_DEVICE=cpu  — XTTS v2 has a known bug on Mac MPS
+# (it hangs silently). HuBERT and ECAPA use MPS fine.
+
+# ── Device for encoder models (HuBERT, ECAPA) ───────────────────────────
+DEVICE=mps
+# Use 'mps' on Mac Apple Silicon for 3x speedup
+# Use 'cpu' if you get MPS errors
+
+# ── Qdrant — vector database (Docker service) ───────────────────────────
+QDRANT_HOST=localhost
+QDRANT_PORT=6333
+QDRANT_COLLECTION_NAME=accent_embeddings
+QDRANT_TIMEOUT=30
+
+# ── Redis — task queue + pub/sub (Docker service) ───────────────────────
+REDIS_URL=redis://localhost:6379/0
+CELERY_BROKER_URL=redis://localhost:6379/0
+CELERY_RESULT_BACKEND=redis://localhost:6379/1
+
+# ── PostgreSQL — jobs database (Docker service) ─────────────────────────
+POSTGRES_URL=postgresql+asyncpg://acvc:acvc_password@localhost:5432/acvc
+
+# ── MinIO — audio file storage (Docker service) ─────────────────────────
+MINIO_ENDPOINT=localhost:9000
+MINIO_ACCESS_KEY=acvc_minio
+MINIO_SECRET_KEY=acvc_minio_secret
+MINIO_BUCKET_INPUT=voice-inputs
+MINIO_BUCKET_OUTPUT=voice-outputs
+MINIO_SECURE=false
+
+# ── Audio constraints ────────────────────────────────────────────────────
+AUDIO_MIN_DURATION_S=2.0
+AUDIO_MAX_DURATION_S=30.0
+AUDIO_MAX_FILE_SIZE_MB=50
+AUDIO_TARGET_SAMPLE_RATE=22050
+
+# ── Rate limiting ────────────────────────────────────────────────────────
+RATE_LIMIT_REQUESTS_PER_MINUTE=20
+
+# ── L2 Arctic speaker → accent mapping ──────────────────────────────────
+# This tells the indexer which speaker folder belongs to which accent
+L2ARCTIC_SPEAKER_ACCENT_MAP={"ABA":"arabic","YBAA":"arabic","ZHAA":"arabic","BWC":"mandarin","LXC":"mandarin","NCC":"mandarin","TXHC":"mandarin","ASI":"hindi","RRBI":"hindi","SVBI":"hindi","TNI":"hindi","HJK":"korean","HKK":"korean","YDCK":"korean","YKWK":"korean","EBVS":"spanish","ERMS":"spanish","MBMPS":"spanish","NJS":"american","PNV":"vietnamese","THV":"vietnamese","TLV":"vietnamese"}
+
+# ── CORS for local development ───────────────────────────────────────────
+ALLOWED_ORIGINS=["http://localhost:3000","http://localhost:5173","http://localhost:8000"]
+
+# ── API prefix ───────────────────────────────────────────────────────────
+API_PREFIX=/api/v1
+
+The L2ARCTIC_DATA_DIR must be an ABSOLUTE path. Get the exact path by running: cd accent_voice_cloning/backend/data/l2arctic_release_v5.0 && pwd  — then paste the output into .env.
+
+✅  VERIFY: .env file saved with all values filled in — especially L2ARCTIC_DATA_DIR pointing to your actual dataset folder
+
+  PHASE 2 — START DOCKER SERVICES
+
+PHASE 2  —  Boot Qdrant + Redis + PostgreSQL + MinIO
+~2 min
+
+Step 2-A  Start all Docker services
+Open a dedicated terminal for Docker. Leave it open — these services must stay running the entire time.
+
+Terminal 1 (Docker) — keep this tab open permanently
+# Navigate to project root (where docker-compose.yml lives)
+cd accent_voice_cloning
+
+# Start all 4 services in background
+docker-compose up -d
+
+# Expected output:
+# [+] Running 4/4
+#  ✔ Container acvc_qdrant    Started
+#  ✔ Container acvc_redis     Started
+#  ✔ Container acvc_postgres  Started
+#  ✔ Container acvc_minio     Started
+
+# Wait 10 seconds for services to fully initialise, then check:
+docker-compose ps
+
+# All 4 should show: STATUS = running (healthy)
+
+Step 2-B  Verify each service is alive
+Terminal 1 (Docker) — health checks
+# 1. Qdrant vector database
+curl http://localhost:6333/healthz
+# Expected: {"title":"qdrant - vector search engine"}
+
+# 2. Redis
+redis-cli ping
+# Expected: PONG
+# If redis-cli not installed: brew install redis
+
+# 3. PostgreSQL
+PGPASSWORD=acvc_password psql -h localhost -U acvc -d acvc -c 'SELECT 1;'
+# Expected: ?column? = 1
+# If psql not installed: brew install postgresql
+
+# 4. MinIO console (open in browser)
+# URL: http://localhost:9001
+# Login: acvc_minio  /  acvc_minio_secret
+# You should see the MinIO web console
+
+✅  VERIFY: All 4 services respond. Qdrant returns JSON, Redis returns PONG, Postgres returns 1, MinIO console loads in browser.
+
+  PHASE 3 — VALIDATE THE DATASET
+
+PHASE 3  —  Scan L2 Arctic — Confirm Files Are Readable
+~5 min
+
+Step 3-A  Run the dataset scanner
+Open a second terminal for Python commands. Keep the Docker terminal (Terminal 1) separate.
+
+Terminal 2 (Python) — open new tab, keep venv activated
+cd accent_voice_cloning/backend
+source .venv/bin/activate
+# Prompt should show (.venv)
+
+# Run the L2 Arctic dataset scanner
+python -m data.preprocess_l2arctic --scan
+
+# This walks every speaker directory and counts WAV files.
+# Fast mode — does NOT load audio files (takes ~1 minute).
+
+# Expected output:
+# ════════════════════════════════════════════════════
+#  L2 Arctic Dataset Scan Report
+# ════════════════════════════════════════════════════
+#  Dataset root: /Users/.../l2arctic_release_v5.0
+#  Speakers found: 22
+#
+#  Speaker  Accent      WAV files  Status
+#  ABA      arabic      1132       ✓ OK
+#  ASI      hindi       1132       ✓ OK
+#  BWC      mandarin    1150       ✓ OK
+#  EBVS     spanish     1132       ✓ OK
+#  ERMS     spanish     1132       ✓ OK
+#  HJK      korean      1132       ✓ OK
+#  HKK      korean      1132       ✓ OK
+#  ...
+#
+#  Total WAV files: 24,116
+#  Accents:  arabic, hindi, mandarin, korean, spanish, vietnamese, american
+#  ✓ READY TO INDEX
+
+✅  VERIFY: All speakers show ✓ OK and the report ends with READY TO INDEX
+
+If any speaker shows 0 files or MISSING: check that your L2ARCTIC_DATA_DIR in .env points to the right folder AND that the folder contains subdirectories named exactly ABA, ASI, BWC etc. (uppercase, case-sensitive).
+
+Step 3-B  Confirm the wav/ subfolder structure
+Terminal 2 — spot-check one speaker's files
+# List the first 5 WAV files for speaker ASI:
+ls data/l2arctic_release_v5.0/ASI/wav/ | head -5
+
+# Expected:
+# arctic_a0001.wav
+# arctic_a0002.wav
+# arctic_a0003.wav
+# arctic_a0004.wav
+# arctic_a0005.wav
+
+# Play one to verify it's a valid audio file:
+afplay data/l2arctic_release_v5.0/ASI/wav/arctic_a0001.wav
+# You should hear a woman reading an English sentence with a Hindi accent
+
+✅  VERIFY: ls shows arctic_a000x.wav files. afplay plays a clear English sentence with the speaker's accent.
+
+
+  PHASE 4 — BUILD THE RAG SYSTEM
+
+PHASE 4  —  Encode All Audio → Store Embeddings in Qdrant
+2-4 hours
+
+This is the core offline build step. For every WAV file in L2 Arctic, the indexer:
+
+	•	Loads the audio → resamples to 16kHz → normalises
+	•	Runs it through HuBERT-Large (frozen) → extracts layer-18 hidden states
+	•	Applies AttentiveStatisticsPooling → produces a 2048-dimensional accent embedding
+	•	L2-normalises the vector (makes it a unit vector for cosine similarity)
+	•	Upserts the vector + metadata (accent, speaker, file path, quality score) into Qdrant
+
+After this phase, Qdrant contains ~22,000 searchable accent embeddings. When a user selects 'Hindi', the retriever does a vector search in Qdrant and finds the 8 most representative Hindi audio files to feed into XTTS v2.
+
+Step 4-A  Test index ONE speaker first (Hindi — speaker ASI)
+Always start with one speaker. This takes 5-15 minutes and lets you confirm the entire HuBERT→Qdrant pipeline works before committing to a 4-hour full run.
+
+Terminal 2 — Index single speaker ASI (Hindi)
+cd accent_voice_cloning/backend
+source .venv/bin/activate
+
+python -m app.vector_store.indexer \
+    --data-dir data/l2arctic_release_v5.0 \
+    --speaker ASI \
+    --batch-size 8
+
+# What you'll see:
+# [indexer] Scanning speaker: ASI
+# [indexer] Found 1132 WAV files in ASI/wav/
+# [indexer] Batch 1/142 — processing 8 files
+# [hubert]  Loading HuBERT-Large from HuggingFace... (downloads ~1.2 GB first time)
+# [hubert]  Model loaded on device=mps
+# [hubert]  Encoding 8 clips...
+# [qdrant]  Upserting 8 points to collection 'accent_embeddings'
+# [indexer] Batch 1 complete. Checkpoint saved.
+# [indexer] Batch 2/142 — processing 8 files
+# ...
+# [indexer] ✓ ASI complete: 1,089 points indexed (43 skipped — too short < 2s)
+
+# NOTE: First run downloads HuBERT-Large (~1.2 GB). Subsequent runs skip download.
+# batch-size 8 is safe for Mac with 16GB RAM. Reduce to 4 if you get memory errors.
+
+✅  VERIFY: Final line shows 'ASI complete: ~1,000 points indexed'
+
+Step 4-B  Verify ASI embeddings are in Qdrant
+Terminal 2 — Check Qdrant contains the embeddings
+python -m app.vector_store.client --health --distribution
+
+# Expected output:
+# Qdrant health: OK
+# Collection: accent_embeddings
+# Vector dimension: 2048
+# Total points: 1,089
+
+# Accent distribution:
+#   hindi:  1089   ← the ASI speaker embeddings
+#   arabic: 0
+#   mandarin: 0
+#   ...
+
+# Also check the Qdrant web dashboard:
+# Browser: http://localhost:6333/dashboard
+# → Collections → accent_embeddings → Shows 1089 vectors
+
+# Test retrieval works — get 6 best Hindi reference clips:
+python -m app.vector_store.retriever --accent hindi --top-k 6
+
+# Expected output:
+# Retrieved 6 references for accent='hindi'
+# 1. /path/to/ASI/wav/arctic_a0023.wav  score=0.91  duration=4.2s
+# 2. /path/to/ASI/wav/arctic_a0089.wav  score=0.89  duration=5.1s
+# ...
+
+✅  VERIFY: Distribution shows hindi: ~1000. Retriever returns 6 file paths that actually exist on disk.
+
+Step 4-C  Index ALL speakers — full RAG system build
+Now index every speaker. This takes 2-4 hours on Mac CPU. It checkpoints after every batch — if interrupted, just re-run the same command and it resumes where it left off.
+
+Terminal 2 — Index all speakers (run and leave running)
+# Run this and leave it. Come back in 2-4 hours.
+# You can safely continue to Phase 5 in a DIFFERENT terminal
+# as long as you have at least ONE accent indexed (ASI gives you 'hindi')
+
+python -m app.vector_store.indexer \
+    --data-dir data/l2arctic_release_v5.0 \
+    --batch-size 16
+
+# It will process all 22 speakers in alphabetical order.
+# Progress looks like:
+# [indexer] === Starting full dataset index ===
+# [indexer] Speakers to process: ABA, ASI, BWC, EBVS, ERMS, HJK, HKK,
+#           HKK, LXC, MBMPS, NCC, NJS, PNV, RRBI, SVBI, THV, TLV,
+#           TNI, TXHC, YBAA, YDCK, YKWK, ZHAA
+# [indexer] Skipping ASI — already indexed (checkpoint found)
+# [indexer] === Processing ABA (arabic) ===
+# ...
+
+# Monitor progress in a SEPARATE terminal tab at any time:
+python -m app.vector_store.client --distribution
+
+# Final expected distribution after all speakers:
+# arabic:     ~3,000  (ABA + YBAA + ZHAA)
+# hindi:      ~4,000  (ASI + RRBI + SVBI + TNI)
+# mandarin:   ~4,000  (BWC + LXC + NCC + TXHC)
+# korean:     ~4,000  (HJK + HKK + YDCK + YKWK)
+# spanish:    ~2,800  (EBVS + ERMS + MBMPS)
+# vietnamese: ~3,000  (PNV + THV + TLV)
+# american:   ~2,000  (NJS)
+# TOTAL:      ~22,800 vectors
+
+You do NOT need to wait for the full index to finish before moving to Phase 5. You can test with just 'hindi' (from ASI) right now. Index the rest of the speakers in the background.
+
+  PHASE 5 — START THE API SERVER
+
+PHASE 5  —  Boot FastAPI — Loads DB, Models, Routes
+~5 min
+
+Step 5-A  Open a new terminal for the API server
+You should now have: Terminal 1 (Docker running), Terminal 2 (indexer running in background). Open Terminal 3 for the API server.
+
+Terminal 3 (API Server) — open new tab, keep running
+cd accent_voice_cloning/backend
+source .venv/bin/activate
+
+uvicorn app.main:app \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --reload \
+    --log-level info
+
+# Watch the startup sequence carefully. Expected logs:
+
+# INFO  Starting Accent Voice Cloning System  version=0.1.0
+# INFO  Initializing database connection...
+# INFO  Database tables created/verified
+#       ↑ creates synthesis_jobs, accent_catalog, usage_analytics tables in Postgres
+
+# INFO  Connecting to Qdrant...
+# INFO  Qdrant connected  point_count=1089
+#       ↑ confirms Qdrant is reachable and has your embeddings
+
+# INFO  Syncing accent catalog...  accent_count=1
+#       ↑ reads Qdrant distribution, writes to Postgres accent_catalog table
+
+# INFO  Initializing voice cloning pipeline...
+# INFO  [XTTS v2] Downloading model tts_models/multilingual/multi-dataset/xtts_v2
+#       ↑ FIRST RUN ONLY: downloads 1.8 GB. Shows progress bar. Takes 5-10 min.
+# INFO  [XTTS v2] Model loaded on device=cpu
+# INFO  [HuBERT]  Model loaded on device=mps
+# INFO  [ECAPA]   Model loaded on device=mps
+# INFO  Pipeline ready — all models loaded
+
+# INFO  Application startup complete
+# INFO  Uvicorn running on http://0.0.0.0:8000
+#
+# ← Server is ready when you see this last line
+
+The FIRST time you start the server, XTTS v2 downloads 1.8 GB automatically. This takes 5-10 minutes depending on your internet speed. The download is cached — all future startups take only ~90 seconds for model loading.
+
+Step 5-B  Confirm the server is healthy
+Terminal 3 or any new terminal tab — health check
+# Open a new terminal tab for testing (Terminal 4 will be Celery, use Terminal 5 for tests)
+
+curl http://localhost:8000/api/v1/health
+
+# Expected:
+# {
+#   "status": "healthy",
+#   "version": "0.1.0",
+#   "environment": "development",
+#   "uptime_s": 12.4
+# }
+
+# Full component check:
+curl http://localhost:8000/api/v1/health/detailed
+
+# Expected — every component healthy:
+# {
+#   "status": "healthy",
+#   "components": {
+#     "qdrant":   {"status": "healthy", "latency_ms": 38},
+#     "redis":    {"status": "healthy", "latency_ms": 1},
+#     "database": {"status": "healthy", "latency_ms": 5},
+#     "minio":    {"status": "healthy", "latency_ms": 20},
+#     "models":   {"status": "healthy", "details": {"tts": true, "speaker_encoder": true}}
+#   }
+# }
+
+# Check which accents are available:
+curl http://localhost:8000/api/v1/accents
+
+# Expected (shows accents you've indexed):
+# {
+#   "accents": [{
+#     "id": "hindi",
+#     "display_name": "Hindi English",
+#     "clip_count": 1089,
+#     "is_active": true,
+#     "flag_emoji": "🇮🇳"
+#   }],
+#   "total": 1
+# }
+
+✅  VERIFY: Health check returns 'healthy'. Accents endpoint shows at least 'hindi' with clip_count > 0.
+
+Step 5-C  Open the interactive API docs
+Browser
+# Open this in your browser:
+http://localhost:8000/docs
+
+# You will see Swagger UI with all available endpoints.
+# You can explore and test GET endpoints directly here.
+# For POST /voice/clone you will use curl (next phase).
+
+  PHASE 6 — START THE CELERY WORKER
+
+PHASE 6  —  Boot the Async Synthesis Worker
+~2 min
+
+The Celery worker is the process that actually runs XTTS v2 synthesis. The FastAPI server only accepts requests and queues them — without the worker running, jobs stay queued forever and nothing gets synthesised.
+
+Step 6-A  Open Terminal 4 for the Celery worker
+Terminal 4 (Celery Worker) — open new tab, keep running
+cd accent_voice_cloning/backend
+source .venv/bin/activate
+
+celery -A app.tasks.workers worker \
+    --concurrency=2 \
+    --queues=synthesis \
+    --loglevel=info \
+    --hostname=worker1@%h
+
+# Expected startup sequence:
+# [Worker] Worker process starting — pre-loading models...
+# [XTTS v2] Loading model on cpu...   (uses cached model from Phase 5)
+# [HuBERT]  Loading model on mps...
+# [ECAPA]   Loading model on mps...
+# [Worker] Worker models pre-loaded successfully
+#
+# -------------- celery@worker1 v5.x.x (emerald-rush)
+# --- ***** -----
+# -- ******* ---- macOS-...
+# - ** ---------- .> transport:   redis://localhost:6379//
+# - ** ---------- .> concurrency: 2 (prefork)
+# - *** --- * --- .> queues:      synthesis
+#
+# [tasks]
+#   . app.tasks.voice_clone.clone_voice_task
+#
+# [Worker] ready.
+#
+# ← Worker is ready when you see [Worker] ready.
+
+# --concurrency=2 means 2 jobs can run in parallel
+# Each job uses 1 CPU core. Mac M-series has many cores — 2 is safe.
+
+✅  VERIFY: Worker log shows '[Worker] ready.' and the task app.tasks.voice_clone.clone_voice_task is listed
+
+
+  PHASE 7 — SUBMIT YOUR FIRST JOB
+
+PHASE 7  —  Voice + Accent + Text → Synthesised Audio Output
+30-90 sec
+
+Step 7-A  Get a reference audio file
+You need a WAV file of any voice to test with. You have two options:
+
+Option A — Use an L2 Arctic file (fastest test)
+No recording needed. Use an existing file from the dataset.
+
+Reference audio: data/l2arctic_release_v5.0/ASI/wav/arctic_a0001.wav
+This is a Hindi-accented female voice saying an English sentence.
+We will ask the system to CLONE this voice but say DIFFERENT text with Hindi accent.
+
+Note: The output will have the same voice character as arctic_a0001.wav
+but with the text you provide — not the original sentence.
+
+Option B — Use your own voice (real use case)
+Record yourself speaking English for 5-15 seconds.
+Save it as: accent_voice_cloning/backend/my_voice.wav
+
+On Mac — record via QuickTime Player:
+  File → New Audio Recording → Record → Stop → Export as .wav
+
+Or via terminal (requires sox: brew install sox):
+  sox -t coreaudio default my_voice.wav trim 0 10
+
+The output will have YOUR voice characteristics speaking with the target accent.
+
+Step 7-B  Submit the cloning job
+Open Terminal 5 (a new clean tab) for all test commands.
+
+Terminal 5 (Test commands) — submit the job
+cd accent_voice_cloning/backend
+source .venv/bin/activate
+
+# ── Option A: using an L2 Arctic file ─────────────────────────
+curl -X POST http://localhost:8000/api/v1/voice/clone \
+  -F 'voice_file=@data/l2arctic_release_v5.0/ASI/wav/arctic_a0001.wav' \
+  -F 'text=Hello, I am testing the accent voice cloning system.' \
+  -F 'target_accent=hindi' \
+  -F 'top_k_references=6'
+
+# ── Option B: using your own voice ────────────────────────────
+curl -X POST http://localhost:8000/api/v1/voice/clone \
+  -F 'voice_file=@my_voice.wav' \
+  -F 'text=Hello, I am testing the accent voice cloning system.' \
+  -F 'target_accent=hindi' \
+  -F 'top_k_references=6'
+
+# ── Expected response (immediate — under 1 second) ─────────────
+# {
+#   "job_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+#   "status": "QUEUED",
+#   "message": "Job submitted. Use job_id to poll status or stream progress.",
+#   "poll_url": "/api/v1/jobs/f47ac10b-...",
+#   "stream_url": "/api/v1/jobs/f47ac10b-.../stream"
+# }
+
+# SAVE THE job_id — copy it from the response.
+# Set it as a shell variable for easy use in next steps:
+export JOB_ID=f47ac10b-58cc-4372-a567-0e02b2c3d479
+# (replace with YOUR actual job_id from the response above)
+
+✅  VERIFY: You get an immediate JSON response with a job_id UUID. The response arrives in < 1 second.
+
+Step 7-C  Watch the Celery worker pick up the job
+Switch to Terminal 4 (Celery worker). You should immediately see it start processing:
+
+Terminal 4 — what you'll see in the Celery worker logs
+# Within 1-2 seconds of submitting the job:
+
+# [Tasks] Received task: clone_voice_task[f47ac10b-...]
+# [Worker] Clone task started  job_id=f47ac10b  accent=hindi
+# [Worker] Step 1: Loading audio from MinIO...
+# [audio]  Preprocessed: 4.2s → denoised → VAD trimmed → normalised
+# [Worker] Step 2: Encoding speaker identity...
+# [ecapa]  Encoded 192-dim speaker embedding in 0.8s
+# [Worker] Step 3: Retrieving accent references from Qdrant...
+# [qdrant] Querying accent=hindi, limit=40
+# [qdrant] Retrieved 40 candidates → quality reranked → 6 selected
+# [Worker] Step 4: Building speaker_wav list (7 files total)
+# [Worker] Step 5: Running XTTS v2 synthesis...
+# [tts]    Synthesising 9 words on cpu...  (this takes 20-40 seconds)
+# [Worker] Step 6: Normalising output audio...
+# [Worker] Step 7: Uploading to MinIO...
+# [Worker] Clone task completed  job_id=f47ac10b  duration_s=5.4  similarity=0.82
+# [Tasks]  Task clone_voice_task[f47ac10b] succeeded in 38.2s
+
+Step 7-D  Poll the job status until SUCCESS
+Terminal 5 — poll job status
+# Poll every 5 seconds until status = SUCCESS
+watch -n 5 "curl -s http://localhost:8000/api/v1/jobs/$JOB_ID | python3 -m json.tool"
+
+# You'll see status progressing:
+
+# Poll 1 (immediately after submit):
+# { "status": "QUEUED", "progress": 0.0 }
+
+# Poll 2 (~3 seconds in):
+# { "status": "PREPROCESSING", "progress": 0.1, "current_step": "Loading audio..." }
+
+# Poll 3 (~8 seconds in):
+# { "status": "RETRIEVING", "progress": 0.25, "current_step": "Encoding speaker..." }
+
+# Poll 4 (~10 seconds in):
+# { "status": "SYNTHESIZING", "progress": 0.45, "current_step": "Running XTTS v2..." }
+
+# Final poll (30-90 seconds in):
+# {
+#   "status": "SUCCESS",
+#   "progress": 1.0,
+#   "output_audio_url": "http://localhost:9000/voice-outputs/outputs/f47ac10b.../synthesized.wav?...",
+#   "metrics": {
+#     "speaker_similarity": 0.82,
+#     "output_duration_s": 5.4,
+#     "timings": {
+#       "preprocess_s": 1.8,
+#       "retrieval_s": 0.04,
+#       "synthesis_s": 32.1,
+#       "postprocess_s": 0.3
+#     }
+#   }
+# }
+
+# Press Ctrl+C to stop the watch loop once you see SUCCESS
+
+✅  VERIFY: Job status reaches SUCCESS with an output_audio_url and speaker_similarity > 0.0
+
+Step 7-E  Download and play the synthesised audio
+Terminal 5 — download and play the output
+# Method 1: Download via the API streaming endpoint
+curl http://localhost:8000/api/v1/audio/$JOB_ID -o my_output.wav
+
+# Play the synthesised audio:
+afplay my_output.wav
+
+# ── What you should hear ──────────────────────────────────────────────
+# The synthesised audio will say:
+#   'Hello, I am testing the accent voice cloning system.'
+# spoken with:
+#   - The VOICE CHARACTERISTICS of your input audio (same speaker feel)
+#   - The HINDI ACCENT patterns from the L2 Arctic references
+# ─────────────────────────────────────────────────────────────────────
+
+# Method 2: Copy the output_audio_url from the job response
+# and paste it directly in your browser — it plays there too.
+
+# Method 3: Browse MinIO console
+# http://localhost:9001  → Buckets → voice-outputs → outputs/{job_id}/
+
+🎉 SUCCESS — What You Just Built
+You successfully ran the complete RAG-based accent voice cloning pipeline:
+
+INPUT:
+  • Reference audio file (your voice or any WAV)
+  • Target accent: 'hindi'
+  • Text: 'Hello, I am testing the accent voice cloning system.'
+
+WHAT HAPPENED INSIDE:
+  1. Audio uploaded to MinIO  →  Celery task queued in Redis
+  2. Worker preprocessed audio: denoise → VAD trim → normalise
+  3. ECAPA-TDNN extracted 192-dim speaker identity embedding
+  4. Qdrant retrieved top-6 Hindi accent audio clips (from L2 Arctic, indexed in Phase 4)
+  5. XTTS v2 synthesised text using: [your voice] + [6 Hindi reference clips]
+  6. Output normalised → uploaded to MinIO → pre-signed URL generated
+  7. Job marked SUCCESS in PostgreSQL
+
+OUTPUT:
+  • synthesized.wav — your voice speaking with Hindi accent
+  • speaker_similarity: 0.82 — how well the output matches your voice
+
+
+  TROUBLESHOOTING — WHAT TO DO WHEN THINGS GO WRONG
+
+Common Issues and Exact Fixes
+
+Issue: Job stays QUEUED forever — never starts processing
+Diagnosis and fix
+# The Celery worker is not running.
+
+# Check: Is Terminal 4 (Celery) still running?
+# If the tab was closed or crashed, restart it:
+
+cd accent_voice_cloning/backend && source .venv/bin/activate
+celery -A app.tasks.workers worker --concurrency=2 --queues=synthesis --loglevel=info
+
+# Check Redis has the task:
+redis-cli LLEN synthesis
+# Returns the number of tasks waiting in the queue.
+# If > 0, the queue has tasks but no worker is consuming them.
+
+Issue: 'accent not in accent_labels' — HTTP 400 error
+Diagnosis and fix
+# You requested an accent that either:
+#   a) is not in the L2ARCTIC_SPEAKER_ACCENT_MAP in .env, OR
+#   b) has 0 clips indexed in Qdrant
+
+# Check what accents are currently available:
+curl http://localhost:8000/api/v1/accents
+# Only accents with is_active: true can be used.
+
+# Check Qdrant distribution:
+python -m app.vector_store.client --distribution
+
+# If the accent has 0 clips, index its speakers first:
+python -m app.vector_store.indexer --data-dir data/l2arctic_release_v5.0 --speaker YBAA
+# Then restart the API server to sync the accent catalog.
+
+Issue: XTTS v2 synthesis takes forever or hangs on MPS
+Diagnosis and fix
+# XTTS v2 has a known bug on Mac Metal (MPS) — it hangs silently.
+# Fix: force TTS to use CPU.
+
+# Edit your .env file:
+TTS_DEVICE=cpu
+
+# Restart the API server and Celery worker.
+# Synthesis will be slower on CPU (~30-60s per sentence)
+# but it will complete reliably.
+
+# HuBERT and ECAPA can stay on MPS — only TTS must be cpu.
+
+Issue: Qdrant connection refused
+Diagnosis and fix
+curl http://localhost:6333/healthz
+# If this fails: Docker is not running.
+
+cd accent_voice_cloning
+docker-compose ps
+# Check if acvc_qdrant shows 'running'
+
+# If not running:
+docker-compose up -d acvc_qdrant
+
+# Wait 10 seconds, then retry curl.
+
+Issue: 'No references found' or retriever returns empty
+Diagnosis and fix
+# Qdrant collection is empty for the requested accent.
+
+# Check what's indexed:
+python -m app.vector_store.client --distribution
+
+# If all accents show 0, the index was not built.
+# Re-run Phase 4 Step A:
+python -m app.vector_store.indexer --data-dir data/l2arctic_release_v5.0 --speaker ASI
+
+Issue: Low speaker_similarity (< 0.50)
+Diagnosis and fix
+# This means the synthesised voice doesn't sound much like your input.
+# Normal causes:
+
+# 1. Input audio too short (< 5 seconds)
+#    Fix: Record 8-15 seconds of clear speech
+
+# 2. Heavy background noise in input
+#    Fix: Record in a quiet room, or use a headset microphone
+
+# 3. top_k_references too high (accent overpowers voice)
+#    Fix: Reduce references: -F 'top_k_references=4'
+
+# 4. Normal variation — first run is usually lower
+#    Anything > 0.70 is acceptable, > 0.80 is good, > 0.85 is excellent
+
+
+  SUMMARY — ALL TERMINALS AT A GLANCE
+
+The 5-Terminal Cheat Sheet
+
+Terminal 1 — Docker (always running)
+cd accent_voice_cloning
+docker-compose up -d
+
+# Leave this running. Services: Qdrant, Redis, PostgreSQL, MinIO.
+# Check status any time: docker-compose ps
+
+Terminal 2 — Indexer (one-time build, runs in background)
+cd accent_voice_cloning/backend && source .venv/bin/activate
+
+# First: validate dataset
+python -m data.preprocess_l2arctic --scan
+
+# Then: build the RAG system (index one speaker to test):
+python -m app.vector_store.indexer --data-dir data/l2arctic_release_v5.0 --speaker ASI
+
+# Then: index everything (leave running 2-4 hours):
+python -m app.vector_store.indexer --data-dir data/l2arctic_release_v5.0
+
+Terminal 3 — API Server (always running)
+cd accent_voice_cloning/backend && source .venv/bin/activate
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Leave running. Restart when you change code.
+# First startup downloads XTTS v2 (1.8 GB) — takes 5-10 min.
+# Subsequent startups: ~90 seconds.
+
+Terminal 4 — Celery Worker (always running)
+cd accent_voice_cloning/backend && source .venv/bin/activate
+celery -A app.tasks.workers worker --concurrency=2 --queues=synthesis --loglevel=info
+
+# Leave running. This is what actually runs XTTS v2 synthesis.
+# Must be running for jobs to process.
+
+Terminal 5 — Your Test Terminal (ad-hoc commands)
+# Health check:
+curl http://localhost:8000/api/v1/health
+
+# Submit a job:
+curl -X POST http://localhost:8000/api/v1/voice/clone \
+  -F 'voice_file=@data/l2arctic_release_v5.0/ASI/wav/arctic_a0001.wav' \
+  -F 'text=Hello, this is my accented voice.' \
+  -F 'target_accent=hindi'
+
+# Poll job status:
+curl http://localhost:8000/api/v1/jobs/YOUR_JOB_ID
+
+# Download output audio:
+curl http://localhost:8000/api/v1/audio/YOUR_JOB_ID -o output.wav && afplay output.wav
+
+— Once you hear the synthesised audio, the backend is fully operational. Build the frontend next. —

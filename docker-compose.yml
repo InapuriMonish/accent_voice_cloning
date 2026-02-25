@@ -1,0 +1,104 @@
+# ============================================================
+# Accent Voice Cloning — Docker Compose
+# Starts all required backend services for local development.
+# The Python backend and frontend are run separately (not in Docker during dev).
+# ============================================================
+#
+# Start all services:    docker-compose up -d
+# Stop all services:     docker-compose down
+# Reset all data:        docker-compose down -v
+# View logs:             docker-compose logs -f qdrant
+#
+# Services started:
+#   - Qdrant:     http://localhost:6333  (vector DB dashboard: http://localhost:6333/dashboard)
+#   - Redis:      localhost:6379
+#   - PostgreSQL: localhost:5432
+#   - MinIO:      http://localhost:9001  (S3 console)
+# ============================================================
+
+version: "3.9"
+
+services:
+  # ── Qdrant Vector Database ──────────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:v1.11.4
+    container_name: acvc_qdrant
+    ports:
+      - "6333:6333"    # REST API
+      - "6334:6334"    # gRPC API
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__STORAGE__ON_DISK_PAYLOAD=false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis (Celery broker + result backend + cache) ───────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    container_name: acvc_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── PostgreSQL (job logs, user sessions, analytics) ───────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: acvc_postgres
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: acvc
+      POSTGRES_PASSWORD: acvc_password
+      POSTGRES_DB: acvc
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d voiceclone"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── MinIO (S3-compatible object storage for audio files) ────────────────────
+  minio:
+    image: minio/minio:RELEASE.2024-09-22T00-33-43Z
+    container_name: acvc_minio
+    ports:
+      - "9000:9000"    # S3 API
+      - "9001:9001"    # Web console
+    environment:
+      MINIO_ROOT_USER: acvc_minio
+      MINIO_ROOT_PASSWORD: acvc_minio_secret
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  qdrant_storage:
+    name: acvc_qdrant_storage
+  redis_data:
+    name: acvc_redis_data
+  postgres_data:
+    name: acvc_postgres_data
+  minio_data:
+    name: acvc_minio_data
